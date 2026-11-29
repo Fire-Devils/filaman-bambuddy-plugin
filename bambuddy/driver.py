@@ -22,6 +22,7 @@ import math
 import pathlib
 import re
 import time
+import uuid
 from datetime import datetime, timezone
 from functools import cached_property
 from typing import Any, Callable, ClassVar
@@ -5874,7 +5875,10 @@ class Driver(BaseDriver):
         weight_used = data.get("weight_used")
         if not weight_used:
             return
-        fallback_key = event_id or f"legacy:{self._bambuddy_printer_id}:{data.get('subtask_name') or data.get('filename') or 'unknown'}"
+        # Bambuddy sends no event_id and never redelivers an event. A static key
+        # (printer + filename) made FilaMan discard every later print of the same
+        # file as a duplicate, so use one fresh key per event.
+        fallback_key = f"legacy:{self._bambuddy_printer_id}:{uuid.uuid4()}"
         if isinstance(weight_used, dict):
             for slot_key, raw_weight in weight_used.items():
                 weight_g = _float_or_none(raw_weight)
@@ -5896,11 +5900,18 @@ class Driver(BaseDriver):
             logger.info("Skipping internal consumption: Bambuddy Spoolman mode is enabled")
             return
         event_id = str(event.get("event_id") or "").strip()
+        if not event_id:
+            # Bambuddy sends no event_id and never redelivers. A static key per
+            # spool+slot made FilaMan drop every consumption after the first
+            # print as a duplicate, so use one fresh id per event.
+            event_id = f"legacy:{uuid.uuid4()}"
         usage = event.get("usage")
         if not isinstance(usage, list):
             logger.warning("Ignoring malformed spool_usage_logged without usage list")
             return
-        for item in usage:
+        # enumerate keeps skipped items counted, so redelivery yields identical keys
+        # and two items for the same spool+slot in one event do not collide.
+        for index, item in enumerate(usage):
             if not isinstance(item, dict):
                 continue
             weight = _float_or_none(item.get("weight_used"))
@@ -5917,7 +5928,7 @@ class Driver(BaseDriver):
             if filaman_id is None:
                 logger.warning("Unknown Bambuddy spool %s; skipping usage (event=%s)", bb_id, event_id)
                 continue
-            key = f"{event_id or 'legacy'}:{bb_id}:{ams_id if ams_id is not None else ''}:{tray_id if tray_id is not None else ''}"
+            key = f"{event_id}:{index}:{bb_id}:{ams_id if ams_id is not None else ''}:{tray_id if tray_id is not None else ''}"
             await self._report_consumption(filaman_id, weight, source_event_key=key)
 
     async def _resolve_bambuddy_spool_id(self, bambuddy_spool_id: int) -> int | None:
