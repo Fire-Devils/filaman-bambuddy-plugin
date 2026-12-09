@@ -572,6 +572,8 @@ class Driver(BaseDriver):
         self._spoolman_status_known: bool = False
         self._spoolman_last_refresh: float | None = None
         self._spoolman_url: str = ""
+        # Letzter Spoolman-Link-Fehler je Slot ("ams-tray")
+        self._spoolman_link_errors: dict[str, dict[str, Any]] = {}
 
         # -- Original-Location-Cache für Spoolman-Verknüpfung --
         self._spool_original_location: dict[int, int | None] = {}
@@ -6829,6 +6831,34 @@ class Driver(BaseDriver):
         t = format(max(0, tray_id), "X").zfill(4)[-4:]
         return f"{h}{a}{t}"
 
+    def _record_spoolman_link_error(
+        self,
+        ams_id: int,
+        tray_id: int,
+        spool_id: int,
+        message: str,
+        status_code: int | None = None,
+    ) -> None:
+        errors = self.__dict__.setdefault("_spoolman_link_errors", {})
+        errors[f"{ams_id}-{tray_id}"] = {
+            "slot": f"{ams_id}-{tray_id}",
+            "spool_id": spool_id,
+            "status_code": status_code,
+            "message": message,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+
+    @staticmethod
+    def _spoolman_http_error_message(action: str, e: "httpx.HTTPStatusError") -> str:
+        code = e.response.status_code
+        if code in (401, 403):
+            return (
+                f"Spoolman {action} was refused by Bambuddy ({code}): the Bambuddy "
+                f"API key needs the `filaments:update` permission for Spoolman linking"
+            )
+        body = (e.response.text or "")[:200]
+        return f"Spoolman {action} failed: {code} {body}"
+
     async def _handle_spoolman_linking(
         self, ams_id: int, tray_id: int, filaman_spool_id: int
     ) -> None:
@@ -6841,6 +6871,12 @@ class Driver(BaseDriver):
             logger.warning(
                 f"Spool {filaman_spool_id} could not be linked to Spoolman: "
                 f"Bambuddy's Spoolman status is unknown (settings request failed)"
+            )
+            self._record_spoolman_link_error(
+                ams_id,
+                tray_id,
+                filaman_spool_id,
+                "Bambuddy's Spoolman status is unknown (settings request failed)",
             )
             return
 
@@ -6921,10 +6957,22 @@ class Driver(BaseDriver):
                         f"Unlinked old Spoolman spool {old_spool_id} from tray "
                         f"{ams_id}/{tray_id} (replaced by {spoolman_spool_id})"
                     )
+                except httpx.HTTPStatusError as e:
+                    msg = self._spoolman_http_error_message("unlink", e)
+                    logger.error(
+                        f"Failed to unlink Spoolman spool {old_spool_id} "
+                        f"from tray {ams_id}/{tray_id}: {msg}"
+                    )
+                    self._record_spoolman_link_error(
+                        ams_id, tray_id, old_spool_id, msg, e.response.status_code
+                    )
                 except Exception as e:
                     logger.warning(
                         f"Failed to unlink Spoolman spool {old_spool_id} "
                         f"from tray {ams_id}/{tray_id}: {e}"
+                    )
+                    self._record_spoolman_link_error(
+                        ams_id, tray_id, old_spool_id, f"Spoolman unlink failed: {e}"
                     )
 
             # -- Neue Spoolman-Verknüpfung setzen --
@@ -6962,15 +7010,24 @@ class Driver(BaseDriver):
                     f"printer {self._bambuddy_printer_id} tray {ams_id}/{tray_id} "
                     f"(tag={resolved_tag})"
                 )
+                self.__dict__.setdefault("_spoolman_link_errors", {}).pop(
+                    f"{ams_id}-{tray_id}", None
+                )
             except httpx.HTTPStatusError as e:
+                msg = self._spoolman_http_error_message("link", e)
                 logger.error(
-                    f"Spoolman link API error for spool {spoolman_spool_id}: "
-                    f"{e.response.status_code} {e.response.text}"
+                    f"Spoolman link API error for spool {spoolman_spool_id}: {msg}"
+                )
+                self._record_spoolman_link_error(
+                    ams_id, tray_id, spoolman_spool_id, msg, e.response.status_code
                 )
             except Exception as e:
                 logger.warning(
                     f"Failed to link Spoolman spool {spoolman_spool_id} "
                     f"to tray {ams_id}/{tray_id}: {e}"
+                )
+                self._record_spoolman_link_error(
+                    ams_id, tray_id, spoolman_spool_id, f"Spoolman link failed: {e}"
                 )
 
         except Exception as e:
@@ -8844,6 +8901,7 @@ class Driver(BaseDriver):
             "last_sync_error": self._last_sync_error,
             "spoolman_enabled": self._spoolman_enabled,
             "spoolman_url": self._spoolman_url,
+            "spoolman_link_errors": list(self._spoolman_link_errors.values()),
             "active_slot_mappings": len(self._slot_to_filaman_spool),
             "sync_enabled": self._sync_enabled,
             "sync_actions": [
