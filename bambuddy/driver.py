@@ -569,6 +569,8 @@ class Driver(BaseDriver):
 
         # -- Spoolman-Cache --
         self._spoolman_enabled: bool = False
+        self._spoolman_status_known: bool = False
+        self._spoolman_last_refresh: float | None = None
         self._spoolman_url: str = ""
 
         # -- Original-Location-Cache für Spoolman-Verknüpfung --
@@ -744,30 +746,38 @@ class Driver(BaseDriver):
             if self._running:
                 await self._run_startup()
 
-    async def _run_startup(self) -> None:
-        # -- Spoolman-Settings cachen --
+    async def _refresh_spoolman_settings(self) -> bool | None:
+        """Fetch Bambuddy's Spoolman settings. True/False on success, None on failure."""
+        self._spoolman_last_refresh = time.monotonic()
         try:
             resp = await self._client.get(
                 f"{self._bambuddy_url}/api/v1/settings/spoolman"
             )
-            if resp.status_code == 200:
-                data = resp.json()
-                spoolman_val = data.get("spoolman_enabled", False)
-                if isinstance(spoolman_val, bool):
-                    self._spoolman_enabled = spoolman_val
-                else:
-                    self._spoolman_enabled = str(spoolman_val).lower() == "true"
-                self._spoolman_url = data.get("spoolman_url", "") or ""
-                logger.debug(
-                    f"Spoolman status cached: enabled={self._spoolman_enabled}, "
-                    f"url={self._spoolman_url}"
-                )
-            else:
+            if resp.status_code != 200:
                 logger.warning(
-                    f"Spoolman settings returned {resp.status_code}, assuming disabled"
+                    f"Spoolman settings returned {resp.status_code}, status unknown"
                 )
+                return None
+            data = resp.json()
+            spoolman_val = data.get("spoolman_enabled", False)
+            if isinstance(spoolman_val, bool):
+                self._spoolman_enabled = spoolman_val
+            else:
+                self._spoolman_enabled = str(spoolman_val).lower() == "true"
+            self._spoolman_url = data.get("spoolman_url", "") or ""
+            self._spoolman_status_known = True
+            logger.debug(
+                f"Spoolman status cached: enabled={self._spoolman_enabled}, "
+                f"url={self._spoolman_url}"
+            )
+            return self._spoolman_enabled
         except Exception as e:
             logger.warning(f"Failed to fetch Spoolman settings: {e}")
+            return None
+
+    async def _run_startup(self) -> None:
+        # -- Spoolman-Settings cachen --
+        await self._refresh_spoolman_settings()
 
         # -- Cleanup: Alte bambuddy_spool_id Einträge entfernen wenn Sync deaktiviert --
         if not self._sync_enabled:
@@ -4912,8 +4922,11 @@ class Driver(BaseDriver):
           filament.manufacturer.name                → brand
           filament.filament_colors[0].color.hex_code→ rgba (8-stellig RRGGBBAA)
           filament.manufacturer_color_name          → color_name
-          initial_total_weight_g                    → label_weight
-          initial - remaining                       → weight_used
+          initial_total_weight_g - empty_spool_weight_g (netto;
+            sonst filament.raw_material_weight_g, sonst brutto) → label_weight
+          empty_spool_weight_g                      → core_weight
+          netto - remaining                         → weight_used
+          purchase_price / filament.price           → cost_per_kg
           rfid_uid                                  → tag_uid
           "filaman:{id}"                            → note (Reverse-Lookup-Schlüssel)
           printer_params bambu_idx                  → slicer_filament
@@ -4939,13 +4952,38 @@ class Driver(BaseDriver):
         else:
             rgba = "FFFFFFFF"
 
-        initial_weight = float(spool.initial_total_weight_g or 1000.0)
+        gross = getattr(spool, "initial_total_weight_g", None)
+        tare = getattr(spool, "empty_spool_weight_g", None)
+        gross = float(gross) if gross is not None and gross > 0 else None
+        tare = float(tare) if tare is not None and tare > 0 else None
+        filament_net = getattr(fil, "raw_material_weight_g", None) if fil else None
+        filament_net = (
+            float(filament_net) if filament_net is not None and filament_net > 0 else None
+        )
+        if gross is not None and tare is not None and gross > tare:
+            initial_weight = gross - tare
+        elif filament_net is not None:
+            initial_weight = filament_net
+        elif gross is not None:
+            initial_weight = gross
+        else:
+            initial_weight = 1000.0
         remaining = spool.remaining_weight_g
         weight_used = (
             max(0.0, initial_weight - float(remaining))
             if remaining is not None
             else 0.0
         )
+
+        # Preis pro kg (wie FilaMan price_per_gram): Spulenpreis / Netto,
+        # sonst Filamentpreis / Filament-Netto.
+        cost_per_kg: float | None = None
+        purchase_price = getattr(spool, "purchase_price", None)
+        fil_price = getattr(fil, "price", None) if fil else None
+        if purchase_price is not None and initial_weight > 0:
+            cost_per_kg = round(float(purchase_price) / initial_weight * 1000, 2)
+        elif fil_price is not None and filament_net:
+            cost_per_kg = round(float(fil_price) / filament_net * 1000, 2)
 
         # printer_params als {key: value} dict aus der Relationship
         pp: dict[str, str | None] = {
@@ -4966,11 +5004,15 @@ class Driver(BaseDriver):
             "material": (fil.material_type if fil else "PLA") or "PLA",
             "brand": manufacturer_name,
             "rgba": rgba,
-            "label_weight": int(initial_weight),
+            "label_weight": int(round(initial_weight)),
             "weight_used": round(weight_used, 2),
             "weight_locked": False,
             "note": f"filaman:{spool.id}",
         }
+        if tare is not None:
+            payload["core_weight"] = int(round(tare))
+        if cost_per_kg is not None:
+            payload["cost_per_kg"] = cost_per_kg
 
         # Hersteller-Farbname (FilaMan) → Bambuddy color_name (Inventar-Feld).
         # FilaMan ist maßgeblich für den Farbnamen (Filament-Eigenschaft).
@@ -6773,6 +6815,20 @@ class Driver(BaseDriver):
         # (Bei aktiviertem Sync nutzt Bambuddy sein Inventar, nicht Spoolman)
         if self._sync_enabled:
             return
+
+        if not getattr(self, "_spoolman_status_known", False):
+            last = getattr(self, "_spoolman_last_refresh", None)
+            if (
+                self._client
+                and (last is None or time.monotonic() - last >= 60)
+            ):
+                await self._refresh_spoolman_settings()
+            if not getattr(self, "_spoolman_status_known", False):
+                logger.warning(
+                    f"Spool {filaman_spool_id} could not be linked to Spoolman: "
+                    f"Bambuddy's Spoolman status is unknown (settings request failed)"
+                )
+                return
 
         if not self._spoolman_enabled:
             logger.debug(
