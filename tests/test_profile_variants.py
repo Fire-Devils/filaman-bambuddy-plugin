@@ -237,6 +237,26 @@ def test_canonical_printer_model_token_x1_carbon() -> None:
     assert canonical_printer_model_token("X1") == "X1"
 
 
+def test_canonical_printer_model_token_x2d() -> None:
+    # Issue #29: X2D returned an empty token and vanished from the picker.
+    assert canonical_printer_model_token("X2D") == "X2D"
+    assert canonical_printer_model_token("x2d") == "X2D"
+    assert canonical_printer_model_token("Bambu Lab X2D") == "X2D"
+    assert canonical_printer_model_token("Bambu Lab X2D 0.4 nozzle") == "X2D"
+    assert canonical_printer_model_token("A1 Mini") == "A1MINI"
+    assert canonical_printer_model_token("H2D") == "H2D"
+
+
+def test_parse_x2d_preset_names() -> None:
+    assert parse_cloud_preset_name("Bambu PLA Basic @BBL X2D 0.4 nozzle") == (
+        "Bambu PLA Basic", "X2D", 0.4,
+    )
+    assert parse_cloud_preset_name("SUNLU PETG @Bambu Lab X2D 0.6 nozzle") == (
+        "SUNLU PETG", "X2D", 0.6,
+    )
+    assert extract_profile_base_name("Mads TPU95 X2D") == "Mads TPU95"
+
+
 def test_model_collision_p2_not_p2s() -> None:
     index, groups = _index_and_groups()
     base = "Generic PLA"

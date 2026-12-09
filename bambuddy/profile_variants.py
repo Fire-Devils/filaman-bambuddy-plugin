@@ -27,6 +27,7 @@ _KNOWN_PRINTER_MODEL_TOKENS: tuple[str, ...] = (
     "H2D",
     "H2S",
     "H2C",
+    "X2D",
     "X1C",
     "X1",
     "A1MINI",
