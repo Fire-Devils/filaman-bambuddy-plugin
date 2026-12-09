@@ -775,6 +775,17 @@ class Driver(BaseDriver):
             logger.warning(f"Failed to fetch Spoolman settings: {e}")
             return None
 
+    async def _ensure_spoolman_status(self) -> bool:
+        """Re-fetch an unknown Spoolman status (at most once a minute). True when known."""
+        if getattr(self, "_spoolman_status_known", False):
+            return True
+        last = getattr(self, "_spoolman_last_refresh", None)
+        if getattr(self, "_client", None) and (
+            last is None or time.monotonic() - last >= 60
+        ):
+            await self._refresh_spoolman_settings()
+        return bool(getattr(self, "_spoolman_status_known", False))
+
     async def _run_startup(self) -> None:
         # -- Spoolman-Settings cachen --
         await self._refresh_spoolman_settings()
@@ -5909,6 +5920,11 @@ class Driver(BaseDriver):
 
     async def _handle_print_complete(self, data: dict, *, event_id: str = "") -> None:
         """Compatibility path for older Bambuddy print_complete payloads."""
+        if not await self._ensure_spoolman_status():
+            logger.warning(
+                "Bambuddy's Spoolman status is unknown; booking consumption in FilaMan. "
+                "If Bambuddy runs in Spoolman mode this print may be counted twice."
+            )
         if self._spoolman_enabled:
             return
         # A run_event_id marks modern Bambuddy; only spool_usage_logged may consume it.
@@ -5938,6 +5954,11 @@ class Driver(BaseDriver):
 
     async def _handle_spool_usage_logged(self, event: dict) -> None:
         """Consume Bambuddy's already-calculated per-spool usage payload."""
+        if not await self._ensure_spoolman_status():
+            logger.warning(
+                "Bambuddy's Spoolman status is unknown; booking consumption in FilaMan. "
+                "If Bambuddy runs in Spoolman mode this print may be counted twice."
+            )
         if self._spoolman_enabled:
             logger.info("Skipping internal consumption: Bambuddy Spoolman mode is enabled")
             return
@@ -6816,19 +6837,12 @@ class Driver(BaseDriver):
         if self._sync_enabled:
             return
 
-        if not getattr(self, "_spoolman_status_known", False):
-            last = getattr(self, "_spoolman_last_refresh", None)
-            if (
-                self._client
-                and (last is None or time.monotonic() - last >= 60)
-            ):
-                await self._refresh_spoolman_settings()
-            if not getattr(self, "_spoolman_status_known", False):
-                logger.warning(
-                    f"Spool {filaman_spool_id} could not be linked to Spoolman: "
-                    f"Bambuddy's Spoolman status is unknown (settings request failed)"
-                )
-                return
+        if not await self._ensure_spoolman_status():
+            logger.warning(
+                f"Spool {filaman_spool_id} could not be linked to Spoolman: "
+                f"Bambuddy's Spoolman status is unknown (settings request failed)"
+            )
+            return
 
         if not self._spoolman_enabled:
             logger.debug(

@@ -93,3 +93,29 @@ async def test_known_disabled_does_not_refetch():
     get.assert_not_awaited()
     d._get_fallback_spool_tag.assert_not_called()
 
+
+
+@pytest.mark.asyncio
+async def test_usage_event_refreshes_unknown_status_and_skips_in_spoolman_mode():
+    # After a failed startup check, a usage event must re-check the status
+    # so Spoolman mode is respected instead of booking consumption twice.
+    from unittest.mock import AsyncMock, MagicMock
+
+    from bambuddy.driver import Driver
+
+    driver = Driver.__new__(Driver)
+    driver._bambuddy_url = "http://bambuddy"
+    driver._spoolman_enabled = False
+    driver._spoolman_status_known = False
+    driver._spoolman_last_refresh = None
+    driver._spoolman_url = ""
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {"spoolman_enabled": "true", "spoolman_url": "http://sm"}
+    driver._client = MagicMock()
+    driver._client.get = AsyncMock(return_value=resp)
+    driver._report_consumption = AsyncMock()
+
+    await driver._handle_spool_usage_logged({"event_id": "e1", "usage": [{"weight_used": 5}]})
+
+    driver._client.get.assert_awaited_once()
+    driver._report_consumption.assert_not_awaited()
