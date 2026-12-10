@@ -192,6 +192,42 @@ def _ams_tray_code(code: str | None) -> str | None:
     return c
 
 
+_BAMBU_BASIC_CODE_SET: frozenset[str] = frozenset(_BAMBU_BRAND_SLICER_IDS.values())
+
+
+def _is_specific_tray_code(code: str | None, material: str | None) -> bool:
+    """True for a material-specific AMS code (not generic / Bambu basic)."""
+    c = _ams_tray_code(code)
+    if not c or c in _GENERIC_SLICER_ID_SET or c in _BAMBU_BASIC_CODE_SET:
+        return False
+    return _is_known_ams_slicer_code(c) and _tray_matches_material(c, material)
+
+
+def _keep_hint_over_fallback(hint: str | None, material: str | None) -> bool:
+    """True when a stored code should be sent instead of the profile fallback.
+
+    Only builtin Bambu codes (GFA16, GFG03, ...) qualify: Studio ships a system
+    profile for them. Third-party codes (SUN..., P...) still need the fallback,
+    otherwise Studio shows a blank profile.
+    """
+    return _is_specific_tray_code(hint, material) and str(hint).upper().startswith(
+        "GF"
+    )
+
+
+def _would_downgrade_to_basic(
+    new_code: str | None, existing_code: str | None, material: str | None
+) -> bool:
+    """True when *new_code* is a Bambu basic and *existing_code* is more specific.
+
+    A basic code (GFA00, GFG00, ...) must never replace a stored specific code
+    of the same material family (GFA16, GFG03, SUN...).
+    """
+    if not new_code or new_code not in _BAMBU_BASIC_CODE_SET:
+        return False
+    return _is_specific_tray_code(existing_code, material)
+
+
 def _resolve_slicer_id(raw_value: str | None, material: str) -> str:
     """Löst einen Bambu Slicer-Code aus einem Rohwert auf.
 
@@ -4682,6 +4718,17 @@ class Driver(BaseDriver):
         for pid in printer_ids:
             existing = existing_by_pid.get(pid)
             if existing:
+                if _would_downgrade_to_basic(
+                    tray_info_idx,
+                    existing.param_value,
+                    filament.material_type if filament else None,
+                ):
+                    logger.info(
+                        f"Keep bambu_idx {existing.param_value!r} for filament "
+                        f"{filament_id} (printer {pid}); not replacing with "
+                        f"Bambu basic {tray_info_idx!r}"
+                    )
+                    continue
                 if existing.param_value != tray_info_idx:
                     existing.param_value = tray_info_idx
                     changed = True
@@ -6531,6 +6578,7 @@ class Driver(BaseDriver):
         # guaranteed built-in system profile (Generic <material>, or the Bambu-
         # brand basic) so a valid, named profile is always used. Models that DO
         # have a matching profile keep their resolved setting_id and are untouched.
+        fallback_applied: str | None = None
         if not setting_id and self._per_printer_profiles:
             fallback_pref = await self._get_unmatched_profile_fallback()
             generic_code = _GENERIC_SLICER_IDS.get(material.upper())
@@ -6540,7 +6588,15 @@ class Driver(BaseDriver):
                 )
             else:
                 fallback_code = generic_code
-            if fallback_code and fallback_code != bambu_idx_hint:
+            if fallback_code and _keep_hint_over_fallback(bambu_idx_hint, material):
+                logger.info(
+                    f"No per-model slicer profile for {material!r}; keeping "
+                    f"specific code {bambu_idx_hint!r} instead of "
+                    f"{fallback_pref} fallback {fallback_code!r} "
+                    f"for slot {ams_id}/{tray_id}"
+                )
+            elif fallback_code and fallback_code != bambu_idx_hint:
+                fallback_applied = fallback_code
                 logger.info(
                     f"No per-model slicer profile for {material!r}; applying "
                     f"{fallback_pref} fallback {fallback_code!r} "
@@ -6724,6 +6780,9 @@ class Driver(BaseDriver):
                 "setting_id": setting_id or "",
                 "color": color,
                 "ts": time.monotonic(),
+                "code_is_fallback": bool(
+                    fallback_applied and fallback_applied == slicer_filament
+                ),
             }
 
             logger.info(
@@ -7296,6 +7355,14 @@ class Driver(BaseDriver):
 
     def _slot_configure_gen_matches(self, slot_key: str, expected_gen: int) -> bool:
         return self._slot_configure_gen.get(slot_key, 0) == expected_gen
+
+    def _tray_is_own_fallback(self, slot_key: Any, tray_info_idx: str) -> bool:
+        """True when the tray reports the fallback code we sent ourselves."""
+        sent = self._slot_last_sent.get(slot_key)
+        if not sent or not sent.get("code_is_fallback"):
+            return False
+        sent_code = _ams_tray_code(sent.get("code"))
+        return bool(sent_code) and sent_code == _ams_tray_code(tray_info_idx)
 
     def _tray_contradicts_recent_configure(
         self, slot_key: str, tray_info_idx: str
@@ -8602,7 +8669,12 @@ class Driver(BaseDriver):
                     and tray_info_idx not in _GENERIC_SLICER_ID_SET
                 ):
                     learn_spool_id = self._slot_to_filaman_spool[slot_index]
-                    if self._tray_contradicts_recent_configure(
+                    if self._tray_is_own_fallback(slot_index, tray_info_idx):
+                        logger.debug(
+                            f"Skip learning {tray_info_idx!r} on slot "
+                            f"{slot_index}: fallback code sent by the plugin"
+                        )
+                    elif self._tray_contradicts_recent_configure(
                         slot_index, tray_info_idx
                     ):
                         logger.info(
