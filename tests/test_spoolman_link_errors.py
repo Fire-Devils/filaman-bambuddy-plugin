@@ -1,5 +1,6 @@
 """Spoolman link failures are recorded and exposed (issue #27)."""
 
+import asyncio
 import logging
 import sys
 import types
@@ -19,97 +20,192 @@ if "bambuddy" not in sys.modules:
 from bambuddy.driver import Driver  # noqa: E402
 
 
-def _resp(code, text=""):
-    req = httpx.Request("POST", "http://bambuddy/x")
-    return httpx.Response(code, text=text, request=req)
+def _resp(code, text="", method="POST"):
+    req = httpx.Request(method, "http://bambuddy/x")
+    return httpx.Response(code, text=text, request=req, json=None if text else {})
 
 
-def _driver(post, status_known=True):
+def _row(spool=7, ams=0, tray=1, printer=1):
+    return {"printer_id": printer, "ams_id": ams, "tray_id": tray, "spoolman_spool_id": spool}
+
+
+def _driver(post=None, rows=None, status_known=True, apply=True):
     d = Driver.__new__(Driver)
     d._bambuddy_url = "http://bambuddy"
     d._bambuddy_printer_id = 1
     d._printer_serial = "SER"
     d._sync_enabled = False
+    d._apply_to_printer = apply
     d._spoolman_enabled = True
     d._spoolman_status_known = status_known
     d._spoolman_last_refresh = None
     d._spoolman_link_errors = {}
+    d._spoolman_assignment_locks = {}
+    d._spoolman_legacy_logged = False
+    d._slot_configure_gen = {}
     d._client = MagicMock()
     d._client.get = AsyncMock(return_value=_resp(500))
-    d._client.post = post
-    d._bb_get = AsyncMock(return_value={})
-    d._get_fallback_spool_tag = MagicMock(return_value="abcd")
+    d._client.post = AsyncMock(return_value=_resp(200))
+    d._bb_post = post or AsyncMock(return_value={})
+    d._bb_get = AsyncMock(return_value=rows if rows is not None else [_row()])
     d.log_debug = MagicMock()
     return d
 
 
-@pytest.mark.asyncio
-async def test_403_records_permission_hint(caplog):
-    d = _driver(AsyncMock(return_value=_resp(403, "forbidden")))
-    with caplog.at_level(logging.ERROR):
-        await d._handle_spoolman_linking(0, 1, 7)
-    err = d._spoolman_link_errors["0-1"]
-    assert err["status_code"] == 403
-    assert err["spool_id"] == 7
-    assert "filaments:update" in err["message"]
-    assert err["timestamp"]
-    assert any(
-        r.levelno == logging.ERROR and "filaments:update" in r.message
-        for r in caplog.records
-    )
+def _status_error(code, text=""):
+    return httpx.HTTPStatusError("x", request=httpx.Request("POST", "http://b/x"), response=_resp(code, text))
 
 
 @pytest.mark.asyncio
-async def test_other_http_error_has_status_and_body():
-    d = _driver(AsyncMock(return_value=_resp(500, "boom")))
-    await d._handle_spoolman_linking(0, 0, 7)
-    err = d._spoolman_link_errors["0-0"]
-    assert err["status_code"] == 500
-    assert "500" in err["message"] and "boom" in err["message"]
-
-
-@pytest.mark.asyncio
-async def test_success_clears_previous_error():
-    d = _driver(AsyncMock(return_value=_resp(200)))
+async def test_success_posts_payload_verifies_and_clears_error():
+    d = _driver()
     d._record_spoolman_link_error(0, 1, 7, "old", 403)
-    await d._handle_spoolman_linking(0, 1, 7)
+    assert await d._handle_spoolman_linking(0, 1, 7) is True
+    d._bb_post.assert_awaited_once_with(
+        "/api/v1/spoolman/inventory/slot-assignments",
+        {"spoolman_spool_id": 7, "printer_id": 1, "ams_id": 0, "tray_id": 1},
+    )
+    d._bb_get.assert_awaited_once_with(
+        "/api/v1/spoolman/inventory/slot-assignments/all?printer_id=1"
+    )
     assert d._spoolman_link_errors == {}
 
 
 @pytest.mark.asyncio
-async def test_network_exception_recorded(caplog):
-    d = _driver(AsyncMock(side_effect=httpx.ConnectError("down")))
-    with caplog.at_level(logging.WARNING):
-        await d._handle_spoolman_linking(2, 3, 9)
-    err = d._spoolman_link_errors["2-3"]
-    assert err["status_code"] is None
-    assert "down" in err["message"]
+async def test_post_403_records_inventory_update_hint_and_returns_true(caplog):
+    d = _driver(post=AsyncMock(side_effect=_status_error(403, "no")))
+    with caplog.at_level(logging.ERROR):
+        assert await d._handle_spoolman_linking(0, 1, 7) is True
+    err = d._spoolman_link_errors["0-1"]
+    assert err["status_code"] == 403 and err["spool_id"] == 7
+    assert "inventory:update" in err["message"] and err["timestamp"]
+    assert any(r.levelno == logging.ERROR and "inventory:update" in r.message for r in caplog.records)
+    d._bb_get.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_unlink_403_recorded_and_link_still_attempted():
-    post = AsyncMock(side_effect=[_resp(403), _resp(200)])
-    d = _driver(post)
-    d._bb_get = AsyncMock(return_value={"linked": {"ABCD": {"id": 3}}})
-    await d._handle_spoolman_linking(0, 0, 7)
-    assert post.await_count == 2
-    # the successful link afterwards clears the slot entry
-    assert d._spoolman_link_errors == {}
+async def test_readback_403_hint_is_inventory_read():
+    d = _driver()
+    d._bb_get = AsyncMock(side_effect=_status_error(403))
+    assert await d._handle_spoolman_linking(0, 1, 7) is True
+    assert "inventory:read" in d._spoolman_link_errors["0-1"]["message"]
 
 
 @pytest.mark.asyncio
-async def test_unlink_403_recorded_when_link_also_fails():
-    post = AsyncMock(side_effect=[_resp(403), _resp(403)])
-    d = _driver(post)
-    d._bb_get = AsyncMock(return_value={"linked": {"ABCD": {"id": 3}}})
-    await d._handle_spoolman_linking(0, 0, 7)
-    assert "filaments:update" in d._spoolman_link_errors["0-0"]["message"]
-
-
-@pytest.mark.asyncio
-async def test_status_unknown_recorded():
-    d = _driver(AsyncMock(), status_known=False)
-    await d._handle_spoolman_linking(0, 0, 7)
+async def test_other_http_error_recorded_at_error_level(caplog):
+    d = _driver(post=AsyncMock(side_effect=_status_error(500, "boom")))
+    with caplog.at_level(logging.ERROR):
+        assert await d._handle_spoolman_linking(0, 0, 7) is True
     err = d._spoolman_link_errors["0-0"]
-    assert "unknown" in err["message"]
-    d._client.post.assert_not_awaited()
+    assert err["status_code"] == 500 and "500" in err["message"]
+    assert any(r.levelno == logging.ERROR for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_network_error_recorded_as_warning(caplog):
+    d = _driver(post=AsyncMock(side_effect=httpx.ConnectError("down")))
+    with caplog.at_level(logging.WARNING):
+        assert await d._handle_spoolman_linking(2, 3, 9) is True
+    err = d._spoolman_link_errors["2-3"]
+    assert err["status_code"] is None and "ConnectError" in err["message"]
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_readback_mismatch_recorded_returns_true():
+    d = _driver(rows=[_row(spool=99)])
+    assert await d._handle_spoolman_linking(0, 1, 7) is True
+    assert "readback mismatch" in d._spoolman_link_errors["0-1"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_status_unknown_recorded_no_post_returns_true():
+    d = _driver(status_known=False)
+    assert await d._handle_spoolman_linking(0, 0, 7) is True
+    assert "unknown" in d._spoolman_link_errors["0-0"]["message"]
+    d._bb_post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_superseded_returns_false_without_post():
+    d = _driver()
+    d._slot_configure_gen["0-1"] = 2
+    assert await d._handle_spoolman_linking(0, 1, 7, expected_gen=1) is False
+    d._bb_post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_superseded_during_post_returns_false():
+    d = _driver()
+
+    async def post(path, body):
+        d._slot_configure_gen["0-1"] = 5
+        return {}
+
+    d._bb_post = post
+    assert await d._handle_spoolman_linking(0, 1, 7, expected_gen=0) is False
+    d._bb_get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_inventory_only_uses_legacy_link_not_new_post():
+    d = _driver(apply=False)
+    d._bb_get = AsyncMock(return_value={})
+    assert await d._handle_spoolman_linking(0, 1, 7) is True
+    d._bb_post.assert_not_awaited()
+    url = d._client.post.await_args.args[0]
+    assert url.endswith("/api/v1/spoolman/spools/7/link")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [404, 405])
+async def test_missing_route_falls_back_to_legacy_and_logs_once(code, caplog):
+    d = _driver(post=AsyncMock(side_effect=_status_error(code)))
+    d._bb_get = AsyncMock(return_value={})
+    with caplog.at_level(logging.INFO):
+        assert await d._handle_spoolman_linking(0, 1, 7) is True
+        assert await d._handle_spoolman_linking(0, 2, 8) is True
+    assert d._client.post.await_count == 2
+    assert d._client.post.await_args_list[0].args[0].endswith("/spools/7/link")
+    notes = [r for r in caplog.records if "legacy Spoolman link" in r.message]
+    assert len(notes) == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_403_records_filaments_update_hint(caplog):
+    d = _driver(apply=False)
+    d._bb_get = AsyncMock(return_value={})
+    d._client.post = AsyncMock(return_value=_resp(403, "forbidden"))
+    with caplog.at_level(logging.ERROR):
+        assert await d._handle_spoolman_linking(0, 1, 7) is True
+    err = d._spoolman_link_errors["0-1"]
+    assert err["status_code"] == 403 and "filaments:update" in err["message"]
+    assert any(r.levelno == logging.ERROR for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_legacy_unlinks_old_spool_and_success_clears_error():
+    d = _driver(apply=False)
+    d._record_spoolman_link_error(0, 1, 7, "old", 403)
+    d._get_fallback_spool_tag = MagicMock(return_value="abcd")
+    d._bb_get = AsyncMock(return_value={"linked": {"ABCD": {"id": 3}}})
+    assert await d._handle_spoolman_linking(0, 1, 7) is True
+    urls = [c.args[0] for c in d._client.post.await_args_list]
+    assert urls[0].endswith("/spools/3/unlink") and urls[1].endswith("/spools/7/link")
+    assert d._spoolman_link_errors == {}
+
+
+@pytest.mark.asyncio
+async def test_sync_enabled_is_noop():
+    d = _driver()
+    d._sync_enabled = True
+    assert await d._handle_spoolman_linking(0, 1, 7) is True
+    d._bb_post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unexpected_error_is_recorded_and_does_not_raise():
+    driver = _driver()
+    driver._bb_post = AsyncMock(side_effect=KeyError("boom"))
+    assert await driver._handle_spoolman_linking(0, 2, 101) is True
+    assert "KeyError" in driver._spoolman_link_errors["0-2"]["message"]
