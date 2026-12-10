@@ -44,6 +44,8 @@ _KNOWN_PRINTER_MODEL_TOKENS: tuple[str, ...] = (
 _MODEL_ALIASES: dict[str, str] = {
     "A1M": "A1MINI",
     "A1 MINI": "A1MINI",
+    "H2D PRO": "H2DP",
+    "H2DPRO": "H2DP",
     "X1 CARBON": "X1C",
 }
 
@@ -239,38 +241,59 @@ def _clean_model_fragment(raw: str) -> str:
     return s
 
 
-def _known_model_tokens() -> set[str]:
-    return {t.upper() for t in _KNOWN_PRINTER_MODEL_TOKENS}
-
-
-def _models_from_compatible_printers(preset: dict[str, Any]) -> set[str]:
-    """Infer printer models from Bambu ``compatible_printers`` metadata."""
+def compatible_printer_variants(preset: dict[str, Any]) -> set[tuple[str, float | None]]:
+    """Keep each declared model paired with its own nozzle size."""
     compat = preset.get("compatible_printers")
     if not isinstance(compat, list):
         setting = preset.get("setting")
         if isinstance(setting, dict):
             compat = setting.get("compatible_printers")
-    models: set[str] = set()
     if not isinstance(compat, list):
-        return models
-    known = _known_model_tokens()
+        return set()
+    variants = set()
     for entry in compat:
-        token = canonical_printer_model_token(str(entry))
-        if token and token.upper() in known:
-            models.add(token.upper())
-    return models
+        if not isinstance(entry, str):
+            continue
+        token = canonical_printer_model_token(entry)
+        if token:
+            variants.add((token, _parse_compatible_printer_nozzle(entry)))
+    return variants
 
 
 def infer_preset_models(preset: dict[str, Any]) -> set[str]:
-    """Models this cloud preset applies to (name suffix + compatible_printers)."""
+    """Prefer declared compatibility over printer names in the preset label."""
+    declared = compatible_printer_variants(preset)
+    if declared:
+        return {model for model, _ in declared}
     name = (preset.get("name") or preset.get("displayName") or "").strip()
-    models: set[str] = set()
-    if name:
-        _, preset_model, _ = parse_cloud_preset_name(name)
-        if preset_model:
-            models.add(preset_model.upper())
-    models.update(_models_from_compatible_printers(preset))
-    return models
+    _, model, _ = parse_cloud_preset_name(name)
+    return {model} if model else set()
+
+
+def preset_fits_printer(
+    preset: dict[str, Any],
+    name: str | None,
+    model: str | None,
+    nozzle_mm: float | None = None,
+) -> bool | None:
+    """Reject known mismatches; use the name only for missing metadata."""
+    token = canonical_printer_model_token(model)
+    declared = compatible_printer_variants(preset)
+    if declared and token:
+        sizes = {size for variant_model, size in declared if variant_model == token}
+        if not sizes:
+            return False
+        if nozzle_mm is None:
+            return True
+        known_sizes = [size for size in sizes if size is not None]
+        if known_sizes:
+            return any(abs(size - nozzle_mm) < 0.05 for size in known_sizes)
+        return preset_nozzle_fits(name, nozzle_mm) if preset_name_fits_model(name, token) else None
+    model_fits = preset_name_fits_model(name, model)
+    nozzle_fits = preset_nozzle_fits(name, nozzle_mm)
+    if model_fits is False or nozzle_fits is False:
+        return False
+    return model_fits if model_fits is not None else nozzle_fits
 
 
 def preset_applies_to_model(preset: dict[str, Any], model_token: str) -> bool:
@@ -296,44 +319,11 @@ def _model_only_preset_name(name: str) -> bool:
     return " @" in stripped and not _CLOUD_PRESET_SUFFIX_RE.search(stripped)
 
 
-def resolve_preset_nozzle(
-    preset: dict[str, Any],
-    name: str,
-    model: str,
-    parsed_nozzle: float | None,
-) -> float | None:
-    """Resolve nozzle for a cloud preset (name suffix, compatible_printers, stock default)."""
-    if parsed_nozzle is not None:
-        return parsed_nozzle
-    compat = preset.get("compatible_printers")
-    if not isinstance(compat, list):
-        setting = preset.get("setting")
-        if isinstance(setting, dict):
-            compat = setting.get("compatible_printers")
-    if isinstance(compat, list):
-        for entry in compat:
-            nz = _parse_compatible_printer_nozzle(str(entry))
-            if nz is not None:
-                return nz
-    if model and _model_only_preset_name(name):
-        code = (preset.get("code") or "").strip()
-        # Stock builtins (GF*) on every model omit "0.4 nozzle" in the display name.
-        if code.startswith("GF"):
-            return _STOCK_DEFAULT_NOZZLE_MM
-    return None
-
-
-def _preset_index_order(preset: dict[str, Any]) -> int:
-    """Process model-only names first; explicit nozzle names win on duplicate 0.4 keys."""
-    name = (preset.get("name") or "").strip()
-    return 1 if _CLOUD_PRESET_SUFFIX_RE.search(name) else 0
-
-
 def _is_model_variant_code(code: str, name: str) -> bool:
     """True for per-model cloud entries (custom PFUS/GF or any @BBL/@Bambu Lab suffix)."""
     if re.search(r"@\s*(?:Bambu Lab|BBL)\b", name, flags=re.IGNORECASE):
         return True
-    if code.startswith("PFUS"):
+    if is_cloud_setting_id(code):
         return True
     return code.startswith("GF") and "@" in name
 
@@ -343,18 +333,43 @@ def build_variant_index_from_presets(
 ) -> dict[tuple[str, str, float | None], str]:
     """Build ``(base, model, nozzle) -> setting_id`` from cached cloud presets."""
     index: dict[tuple[str, str, float | None], str] = {}
-    for preset in sorted(presets, key=_preset_index_order):
+    winners = {}
+    for preset in presets:
         code = (preset.get("code") or "").strip()
         name = (preset.get("name") or "").strip()
         if not code or not name or not _is_model_variant_code(code, name):
             continue
         base, name_model, nozzle = parse_cloud_preset_name(name)
-        nozzle = resolve_preset_nozzle(preset, name, name_model, nozzle)
         if not base:
             continue
-        models = infer_preset_models(preset) or ({name_model.upper()} if name_model else set())
-        for model in models:
-            index[(base.upper(), model, nozzle)] = code
+        pairs = compatible_printer_variants(preset)
+        if not pairs and name_model:
+            if code.startswith("GF") and _model_only_preset_name(name):
+                nozzle = _STOCK_DEFAULT_NOZZLE_MM
+            pairs = {(name_model, nozzle)}
+        known_models = {model for model, size in pairs if size is not None}
+        for model, size in pairs:
+            if size is None and model in known_models:
+                continue
+            if size is None and model == name_model:
+                size = nozzle
+            key = (base.upper(), model, size)
+            priority = (
+                bool(preset.get("isCustom")),
+                not preset.get("bundledStock"),
+                model == name_model and nozzle is not None and size == nozzle,
+            )
+            # Unknown sizes have historically resolved as 0.4; don't let a
+            # stock 0.4 row shadow a custom row stored under that legacy key.
+            effective_key = (key[0], model, effective_nozzle_mm(size))
+            previous = winners.get(effective_key)
+            if previous is not None:
+                previous_key, previous_priority = previous
+                if previous_priority > priority:
+                    continue
+                index.pop(previous_key)
+            winners[effective_key] = (key, priority)
+            index[key] = code
     return index
 
 
