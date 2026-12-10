@@ -31,7 +31,15 @@ def _driver(get):
     d._spoolman_url = ""
     d._client = MagicMock()
     d._client.get = get
-    d._get_fallback_spool_tag = MagicMock(return_value="")  # stops linking early
+    d._apply_to_printer = True
+    d._bambuddy_printer_id = 1
+    d._spoolman_assignment_locks = {}
+    d._slot_configure_gen = {}
+    d._spoolman_link_errors = {}
+    d._spoolman_legacy_logged = False
+    d._bb_post = AsyncMock(return_value={})  # new slot-assignment route
+    d._bb_get = AsyncMock(return_value=[{"printer_id": 1, "ams_id": 0, "tray_id": 0, "spoolman_spool_id": 5}])
+    d.log_debug = MagicMock()
     return d
 
 
@@ -57,16 +65,16 @@ async def test_refresh_results():
 @pytest.mark.asyncio
 async def test_linking_recovers_after_failed_startup(monkeypatch):
     d = _driver(AsyncMock(return_value=_resp(200, {"spoolman_enabled": True})))
-    await d._handle_spoolman_linking(0, 0, 5)
-    d._get_fallback_spool_tag.assert_called_once()
+    assert await d._handle_spoolman_linking(0, 0, 5) == "ok"
+    d._bb_post.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_still_failing_warns_and_skips(caplog):
     d = _driver(AsyncMock(return_value=_resp(500)))
     with caplog.at_level(logging.WARNING):
-        await d._handle_spoolman_linking(0, 0, 5)
-    d._get_fallback_spool_tag.assert_not_called()
+        assert await d._handle_spoolman_linking(0, 0, 5) == "unverified"
+    d._bb_post.assert_not_awaited()
     assert any("status is unknown" in r.message for r in caplog.records)
 
 
@@ -91,7 +99,7 @@ async def test_known_disabled_does_not_refetch():
     d._spoolman_status_known = True
     await d._handle_spoolman_linking(0, 0, 5)
     get.assert_not_awaited()
-    d._get_fallback_spool_tag.assert_not_called()
+    d._bb_post.assert_not_awaited()
 
 
 

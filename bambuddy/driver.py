@@ -7,8 +7,11 @@ Flows:
      (param_key="bambuddy_spool_id") — kein HTTP-Umweg, da Plugin intern läuft
 
 2. Tray-Konfiguration (FilaMan → Bambuddy):
-   - Primär: POST /api/v1/inventory/assignments (wenn bambuddy_spool_id bekannt)
-   - Fallback: POST /slots/{a}/{t}/configure (bei erstem Start vor Sync)
+   - Spoolman-Modus: POST /api/v1/spoolman/inventory/slot-assignments, vor dem Configure
+     abgewartet (Fallback bei Inventory-only/405/404 {"detail":"Not Found"}: alte /spoolman/spools/{id}/link-Endpunkte;
+     lehnt Bambuddy die Zuordnung ab, bleibt der Slot unverändert und das Zuweisen schlägt fehl)
+   - Natives Inventar: POST /api/v1/inventory/assignments
+   - Abschließend: POST /slots/{a}/{t}/configure für die FilaMan-Profilparameter
 
 3. Verbrauchsmeldung (Bambuddy → FilaMan):
    - WebSocket-Verbindung zu Bambuddy
@@ -428,6 +431,13 @@ def _tray_code_from_profile_base_name(base_name: str) -> str | None:
     return None
 
 
+# Outcome of _handle_spoolman_linking / _legacy_spoolman_link.
+LINK_OK = "ok"  # assignment saved (or nothing to do)
+LINK_UNVERIFIED = "unverified"  # could not be confirmed; caller continues
+LINK_REJECTED = "rejected"  # Bambuddy keeps the old spool; caller must not touch the slot
+LINK_SUPERSEDED = "superseded"  # a newer assignment owns the slot
+
+
 class Driver(BaseDriver):
     """Bambuddy-Driver mit bidirektionaler FilaMan↔Bambuddy Synchronisation.
 
@@ -553,6 +563,9 @@ class Driver(BaseDriver):
         # must not call _send_assignment(expected_gen=None) here — that bumps
         # gen and aborts the assign's configure (and previously skipped location).
         self._slot_configure_inflight: dict[str, int] = {}
+        # Spoolman-POSTs konfigurieren den Drucker ebenfalls. Pro Slot seriell
+        # ausführen, damit ein älterer HTTP-Aufruf keinen neueren Wechsel gewinnt.
+        self._spoolman_assignment_locks: dict[str, asyncio.Lock] = {}
         # Brief settle window so empty→reinsert / pending assign can bump gen
         # before a sticky reassert POSTs the old spool to Bambuddy.
         self._STICKY_REASSERT_SETTLE: float = 0.75
@@ -574,6 +587,7 @@ class Driver(BaseDriver):
         self._spoolman_url: str = ""
         # Letzter Spoolman-Link-Fehler je Slot ("ams-tray")
         self._spoolman_link_errors: dict[str, dict[str, Any]] = {}
+        self._spoolman_legacy_logged = False
 
         # -- Original-Location-Cache für Spoolman-Verknüpfung --
         self._spool_original_location: dict[int, int | None] = {}
@@ -6028,7 +6042,7 @@ class Driver(BaseDriver):
     async def _assign_or_configure(
         self, ams_id: int, tray_id: int, filament_data: dict
     ) -> None:
-        """Primär: Assignment-API (wenn bambuddy_spool_id gesetzt). Fallback: configure-Call.
+        """Bestandszuordnung abwarten, anschließend das FilaMan-Profil konfigurieren.
 
         Beim ersten Start (vor dem Inventory-Sync) kennt FilaMan die bambuddy_spool_id
         noch nicht → Fallback auf den configure-Endpoint (alle Felder einzeln).
@@ -6053,6 +6067,26 @@ class Driver(BaseDriver):
 
         configure_error: Exception | None = None
         try:
+            # Die reguläre Spoolman-Inventar-API benötigt inventory:update,
+            # nicht das für API-Keys gesperrte filaments:update der alten
+            # Tag-Link-API. Sie kann selbst MQTT auslösen: unbedingt abwarten,
+            # bevor _send_assignment das endgültige FilaMan-Profil sendet.
+            if filaman_spool_id and not self._sync_enabled:
+                link_result = await self._handle_spoolman_linking(
+                    ams_id, tray_id, filaman_spool_id, expected_gen=assign_gen
+                )
+                if link_result == LINK_SUPERSEDED:
+                    return  # Ein neuerer Auftrag besitzt den Slot bereits.
+                if link_result == LINK_REJECTED:
+                    # Bambuddy behält die alte Spule: Standort, Slot-Map und
+                    # Tray-Konfiguration unverändert lassen, sonst würde der
+                    # Verbrauch der falschen Spule zugerechnet.
+                    recorded = self._spoolman_link_errors.get(slot_key) or {}
+                    raise RuntimeError(
+                        recorded.get("message")
+                        or f"Spoolman assignment for slot {slot_key} was rejected"
+                    )
+
             # -- Alte Spule aus Standort entfernen wenn Slot überschrieben wird --
             old_filaman_spool_id = self._slot_to_filaman_spool.get(slot_key)
             if old_filaman_spool_id and old_filaman_spool_id != filaman_spool_id:
@@ -6073,22 +6107,6 @@ class Driver(BaseDriver):
                     f"Removed old spool {old_filaman_spool_id} from slot {slot_key} "
                     f"(replaced by {filaman_spool_id})"
                 )
-
-            # -- Spoolman-Link: Vor Assignment alte Spoolman-Verknüpfung prüfen/entfernen --
-            if filaman_spool_id:
-                # Note: we intentionally do NOT record the spool's prior location as a
-                # "home" to restore to later. A spool that leaves a slot is set to *no*
-                # location (see _restore_spool_location). Remembering the prior location
-                # was buggy when that location was itself a slot (a spool moved slot→slot
-                # would be "restored" back into the stale slot instead of being freed).
-                # Spoolman-Linking nur wenn Inventory-Sync DEAKTIVIERT ist
-                # (Bei aktiviertem Sync nutzt Bambuddy sein eigenes Inventar, nicht Spoolman)
-                # Funktion selbst prüft zusätzlich _spoolman_enabled (defensive Programmierung)
-                if not self._sync_enabled:
-                    _t = asyncio.create_task(
-                        self._handle_spoolman_linking(ams_id, tray_id, filaman_spool_id)
-                    )
-                    _t.add_done_callback(self._on_task_done)
 
             # -- Delayed Refetch Helper --
             async def _delayed_refetch():
@@ -6859,38 +6877,210 @@ class Driver(BaseDriver):
         body = (e.response.text or "")[:200]
         return f"Spoolman {action} failed: {code} {body}"
 
+    @staticmethod
+    def _is_route_missing(response: "httpx.Response") -> bool:
+        """True for 405 or FastAPI's unknown-route 404 (`{"detail": "Not Found"}`).
+
+        Other 404s (e.g. "Printer not found") are real answers, not a missing route.
+        """
+        if response.status_code == 405:
+            return True
+        if response.status_code != 404:
+            return False
+        try:
+            return response.json() == {"detail": "Not Found"}
+        except Exception:
+            return False
+
     async def _handle_spoolman_linking(
-        self, ams_id: int, tray_id: int, filaman_spool_id: int
-    ) -> None:
-        # Early return wenn Inventory-Sync AKTIVIERT
-        # (Bei aktiviertem Sync nutzt Bambuddy sein Inventar, nicht Spoolman)
+        self,
+        ams_id: int,
+        tray_id: int,
+        filaman_spool_id: int,
+        *,
+        expected_gen: int | None = None,
+    ) -> str:
+        """Spoolman-Slot zuordnen und die gespeicherte Zuordnung zurücklesen.
+
+        Uses FilaMan's spool ID directly. Returns one of:
+        LINK_OK (assignment saved or nothing to do), LINK_UNVERIFIED (could not
+        be confirmed; the caller continues), LINK_REJECTED (Bambuddy refused or
+        the readback shows another spool: the caller must leave the slot
+        unchanged) or LINK_SUPERSEDED (a newer assignment owns the slot).
+        Failures are recorded and logged. Never raises for expected failures.
+        """
         if self._sync_enabled:
-            return
+            return LINK_OK
+        slot_key = f"{ams_id}-{tray_id}"
+        lock = self._spoolman_assignment_locks.setdefault(slot_key, asyncio.Lock())
 
-        if not await self._ensure_spoolman_status():
-            logger.warning(
-                f"Spool {filaman_spool_id} could not be linked to Spoolman: "
-                f"Bambuddy's Spoolman status is unknown (settings request failed)"
+        def superseded() -> bool:
+            return expected_gen is not None and not self._slot_configure_gen_matches(
+                slot_key, expected_gen
             )
-            self._record_spoolman_link_error(
-                ams_id,
-                tray_id,
-                filaman_spool_id,
-                "Bambuddy's Spoolman status is unknown (settings request failed)",
+
+        def record(message: str, code: int | None, level: int) -> None:
+            logger.log(level, f"Spoolman slot assignment for spool {filaman_spool_id}: {message}")
+            self._record_spoolman_link_error(ams_id, tray_id, filaman_spool_id, message, code)
+
+        async with lock:
+            if superseded():
+                return LINK_SUPERSEDED
+            try:
+                status_known = await self._ensure_spoolman_status()
+                if superseded():
+                    return LINK_SUPERSEDED
+                if not status_known:
+                    record(
+                        "Bambuddy's Spoolman status is unknown (settings request failed)",
+                        None,
+                        logging.WARNING,
+                    )
+                    return LINK_UNVERIFIED
+                if not self._spoolman_enabled:
+                    logger.debug(
+                        f"Spoolman linking skipped for spool {filaman_spool_id}: "
+                        f"spoolman_enabled=False on Bambuddy side"
+                    )
+                    return LINK_OK
+                if not self._client:
+                    logger.warning("Spoolman linking skipped: HTTP client not initialized")
+                    return LINK_OK
+                printer_id = _int_or_none(self._bambuddy_printer_id)
+                if printer_id is None or printer_id <= 0 or filaman_spool_id <= 0:
+                    raise ValueError("Spoolman assignment requires positive printer and spool IDs")
+            except ValueError as exc:
+                record(str(exc), None, logging.ERROR)
+                return LINK_REJECTED
+            except Exception as exc:
+                record(f"Spoolman status check failed: {type(exc).__name__}: {exc}", None, logging.WARNING)
+                return LINK_UNVERIFIED
+
+            if not self._apply_to_printer:
+                # The new POST also configures the tray via MQTT, which an
+                # inventory-only driver must not do: use the legacy route.
+                result = await self._legacy_spoolman_link(ams_id, tray_id, filaman_spool_id)
+                return LINK_SUPERSEDED if superseded() else result
+
+            payload = {
+                "spoolman_spool_id": filaman_spool_id,
+                "printer_id": printer_id,
+                "ams_id": ams_id,
+                "tray_id": tray_id,
+            }
+            path = "/api/v1/spoolman/inventory/slot-assignments"
+            # (message, status code, log level) when the POST did not succeed
+            # and the outcome has to be decided by the readback.
+            post_failure: tuple[str, int | None, int] | None = None
+            try:
+                await self._bb_post(path, payload)
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code
+                if self._is_route_missing(exc.response):
+                    # Older Bambuddy without the route.
+                    if not self.__dict__.get("_spoolman_legacy_logged"):
+                        self._spoolman_legacy_logged = True
+                        logger.info(
+                            "Bambuddy has no slot-assignment route "
+                            f"(HTTP {code}); using legacy Spoolman link endpoints"
+                        )
+                    result = await self._legacy_spoolman_link(ams_id, tray_id, filaman_spool_id)
+                    return LINK_SUPERSEDED if superseded() else result
+                message = f"Spoolman assignment failed: HTTP {code}"
+                if code in (401, 403):
+                    message += "; check the Bambuddy API key and its `inventory:update` permission"
+                elif code < 500:
+                    detail = (exc.response.text or "")[:200]
+                    if detail:
+                        message += f" {detail}"
+                if 400 <= code < 500:
+                    record(message, code, logging.ERROR)
+                    return LINK_REJECTED
+                post_failure = (message, code, logging.ERROR)
+            except httpx.RequestError as exc:
+                post_failure = (
+                    f"Spoolman assignment failed: {type(exc).__name__}", None, logging.WARNING
+                )
+            except Exception as exc:
+                post_failure = (
+                    f"Spoolman assignment failed: {type(exc).__name__}: {exc}", None, logging.WARNING
+                )
+            if post_failure is None:
+                self.log_debug("out", f"POST {path}", payload)
+            if superseded():
+                return LINK_SUPERSEDED
+
+            # The list route supports AMS HT and external holders on older
+            # Bambuddy versions, where the single-slot route does not.
+            rows = None
+            readback_error: tuple[str, int | None] | None = None
+            try:
+                rows = await self._bb_get(f"{path}/all?printer_id={printer_id}")
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code
+                msg = f"Spoolman assignment readback failed: HTTP {code}"
+                if code in (401, 403):
+                    msg += "; check the Bambuddy API key and its `inventory:read` permission"
+                readback_error = (msg, code)
+            except Exception as exc:
+                readback_error = (
+                    f"Spoolman assignment readback failed: {type(exc).__name__}", None
+                )
+            if superseded():
+                return LINK_SUPERSEDED
+
+            matched = readback_error is None and isinstance(rows, list) and any(
+                isinstance(row, dict)
+                and row.get("printer_id") == printer_id
+                and row.get("ams_id") == ams_id
+                and row.get("tray_id") == tray_id
+                and row.get("spoolman_spool_id") == filaman_spool_id
+                for row in rows
             )
-            return
 
-        if not self._spoolman_enabled:
-            logger.debug(
-                f"Spoolman linking skipped for spool {filaman_spool_id}: "
-                f"spoolman_enabled=False on Bambuddy side"
+            if matched:
+                if post_failure is not None:
+                    logger.warning(
+                        f"Spoolman assignment POST for slot {slot_key} failed "
+                        f"({post_failure[0]}) but the assignment is saved"
+                    )
+                self._spoolman_link_errors.pop(slot_key, None)
+                logger.info(
+                    f"Verified Spoolman assignment: spool {filaman_spool_id} -> "
+                    f"printer {self._bambuddy_printer_id} AMS {ams_id}/{tray_id}"
+                )
+                return LINK_OK
+
+            if post_failure is not None:
+                message, code, level = post_failure
+                if readback_error is not None:
+                    message += f" (readback also failed: {readback_error[0]})"
+                else:
+                    message += " (readback does not show the assignment)"
+                record(message, code, level)
+                return LINK_REJECTED
+            if readback_error is not None:
+                record(
+                    f"Spoolman assignment sent but could not be verified: {readback_error[0]}",
+                    readback_error[1],
+                    logging.WARNING,
+                )
+                return LINK_UNVERIFIED
+            record(
+                f"Spoolman assignment readback mismatch for slot {slot_key}", None, logging.ERROR
             )
-            return
+            return LINK_REJECTED
 
-        if not self._client:
-            logger.warning("Spoolman linking skipped: HTTP client not initialized")
-            return
+    async def _legacy_spoolman_link(
+        self, ams_id: int, tray_id: int, filaman_spool_id: int
+    ) -> str:
+        """Legacy link via /spoolman/spools/{id}/link and /unlink (needs filaments:update).
 
+        Used for inventory-only mode and Bambuddy versions without the
+        slot-assignment route. Records/clears errors; never raises. Returns
+        LINK_OK on a successful /link, LINK_REJECTED on an HTTP 4xx from /link and
+        LINK_UNVERIFIED otherwise (no readback exists for the legacy route).
+        """
         # -- Diagnostic-Log am Einstiegspunkt --
         logger.info(
             f"Spoolman linking: spool={filaman_spool_id} -> tray {ams_id}/{tray_id} "
@@ -6915,7 +7105,7 @@ class Driver(BaseDriver):
                     f"Spoolman linking skipped for spool {spoolman_spool_id}: "
                     f"no printer serial available (needed for fallback tag)"
                 )
-                return
+                return LINK_UNVERIFIED
 
             logger.debug(
                 f"Spoolman link tag for slot {ams_id}/{tray_id}: "
@@ -7013,6 +7203,7 @@ class Driver(BaseDriver):
                 self.__dict__.setdefault("_spoolman_link_errors", {}).pop(
                     f"{ams_id}-{tray_id}", None
                 )
+                return LINK_OK
             except httpx.HTTPStatusError as e:
                 msg = self._spoolman_http_error_message("link", e)
                 logger.error(
@@ -7021,6 +7212,9 @@ class Driver(BaseDriver):
                 self._record_spoolman_link_error(
                     ams_id, tray_id, spoolman_spool_id, msg, e.response.status_code
                 )
+                if 400 <= e.response.status_code < 500:
+                    return LINK_REJECTED
+                return LINK_UNVERIFIED
             except Exception as e:
                 logger.warning(
                     f"Failed to link Spoolman spool {spoolman_spool_id} "
@@ -7029,9 +7223,11 @@ class Driver(BaseDriver):
                 self._record_spoolman_link_error(
                     ams_id, tray_id, spoolman_spool_id, f"Spoolman link failed: {e}"
                 )
+                return LINK_UNVERIFIED
 
         except Exception as e:
             logger.warning(f"Spoolman linking failed for tray {ams_id}/{tray_id}: {e}")
+            return LINK_UNVERIFIED
 
     async def _is_own_slot_location(self, db, location_id: int | None) -> bool:
         """True if location_id is an AMS-slot location managed by THIS printer.
