@@ -9,12 +9,14 @@ key needs `inventory:update` for this, plus `inventory:read` for the readback
 that verifies the assignment.
 
 In inventory-only mode, and for Bambuddy versions without that route (HTTP
-404/405), the plugin falls back to the legacy link endpoints
+405, or the unknown-route 404 `{"detail": "Not Found"}`), the plugin falls back to the legacy link endpoints
 (`/api/v1/spoolman/spools/{id}/link` and `/unlink`). Bambuddy protects these
 with the `filaments:update` permission, which API keys often lack.
 
-A failed assignment never stops the tray configuration or the FilaMan location
-update.
+If Bambuddy rejects the assignment (for example a 4xx answer, or the readback
+shows another spool), FilaMan leaves the slot unchanged and the assign fails.
+If the assignment cannot be verified (readback failed, status unknown), the
+assign continues and the log says so.
 
 Linking failures (for example a missing permission) are written to the log and
 listed under `spoolman_link_errors` in the driver health info.

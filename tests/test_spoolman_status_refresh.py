@@ -65,7 +65,7 @@ async def test_refresh_results():
 @pytest.mark.asyncio
 async def test_linking_recovers_after_failed_startup(monkeypatch):
     d = _driver(AsyncMock(return_value=_resp(200, {"spoolman_enabled": True})))
-    await d._handle_spoolman_linking(0, 0, 5)
+    assert await d._handle_spoolman_linking(0, 0, 5) == "ok"
     d._bb_post.assert_awaited_once()
 
 
@@ -73,7 +73,7 @@ async def test_linking_recovers_after_failed_startup(monkeypatch):
 async def test_still_failing_warns_and_skips(caplog):
     d = _driver(AsyncMock(return_value=_resp(500)))
     with caplog.at_level(logging.WARNING):
-        await d._handle_spoolman_linking(0, 0, 5)
+        assert await d._handle_spoolman_linking(0, 0, 5) == "unverified"
     d._bb_post.assert_not_awaited()
     assert any("status is unknown" in r.message for r in caplog.records)
 
