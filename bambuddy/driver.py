@@ -78,8 +78,7 @@ from .profile_variants import (
     infer_default_base_name,
     is_cloud_setting_id,
     parse_cloud_preset_name,
-    preset_name_fits_model,
-    preset_nozzle_fits,
+    preset_fits_printer,
     resolve_cloud_variant_detailed,
     resolve_cloud_variant_from_index,
     uniform_variant_code,
@@ -88,6 +87,7 @@ from .profile_variants import (
     is_override_profile_source,
     normalize_profiles_for_filament_copy,
 )
+from .stock_presets import stock_presets
 
 logger = logging.getLogger(__name__)
 
@@ -366,6 +366,32 @@ def _float_or_none(v: Any) -> float | None:
         return float(v) if v not in (None, "") else None
     except (ValueError, TypeError):
         return None
+
+
+def _reported_nozzle_mm(status: dict[str, Any]) -> float | None:
+    """Read Bambuddy's per-extruder status, then older flat status fields."""
+    nozzles = status.get("nozzles")
+    if isinstance(nozzles, list):
+        sizes = [
+            _float_or_none(nozzle.get("nozzle_diameter")) if isinstance(nozzle, dict) else None
+            for nozzle in nozzles
+        ]
+        active = _int_or_none(status.get("active_extruder"))
+        if active is not None and 0 <= active < len(sizes):
+            size = sizes[active]
+            if size is not None and size > 0:
+                return size
+        known_sizes = {size for size in sizes if size and size > 0}
+        if len(known_sizes) == 1:
+            return known_sizes.pop()
+    for key in ("nozzle_diameter", "nozzle_size", "nozzle_diameters", "nozzle_diameter_mm"):
+        value = status.get(key)
+        if isinstance(value, (list, tuple)):
+            value = value[0] if value else None
+        size = _float_or_none(value)
+        if size and size > 0:
+            return size
+    return None
 
 
 def _nozzle_temperature(v: Any) -> int | None:
@@ -1325,6 +1351,9 @@ class Driver(BaseDriver):
             return None
         if preset_id.startswith("builtin_"):
             preset_id = _extract_bambu_idx(preset_id)
+        stock = stock_presets().get(preset_id)
+        if stock:
+            return _ams_tray_code(stock["filament_id"])
         hit, cached = self._get_cached_cloud_preset(preset_id)
         if hit:
             return _ams_tray_code(cached)
@@ -1477,12 +1506,13 @@ class Driver(BaseDriver):
     async def _load_cloud_presets(self, force: bool = False) -> list[dict[str, Any]]:
         """Lädt (gecached) die gemergte Bambu-Cloud-Preset-Liste.
 
-        Quelle (genau wie Bambuddys nativer Picker):
+        Quellen:
           - GET /api/v1/cloud/filaments       (~1825 Cloud-Presets, code = setting_id)
           - GET /api/v1/cloud/builtin-filaments (generische Basis, code = filament_id/GFxx)
+          - Paketierte Metadaten der offiziellen Bambu-Studio-Profile
 
         Liefert eine Liste aus {code, name, displayName, isCustom}. Bei fehlender
-        Cloud-Verbindung wird eine leere Liste zurückgegeben (nie Exception).
+        Cloud-Verbindung bleiben die paketierten und zuletzt bekannten Profile verfügbar.
         """
         now = time.monotonic()
         # A degraded catalog (builtins only, /cloud/filaments failed on first
@@ -1502,6 +1532,7 @@ class Driver(BaseDriver):
 
         merged: list[dict[str, Any]] = []
         seen: set[str] = set()
+        stock = stock_presets()
 
         # 1. Generische Basis-Presets (GFxx)
         try:
@@ -1544,8 +1575,10 @@ class Driver(BaseDriver):
                     display = f"{name} (Custom)" if is_custom else name
                     setting = c.get("setting") if isinstance(c.get("setting"), dict) else None
                     compat = c.get("compatible_printers")
-                    if not isinstance(compat, list) and setting:
+                    if (not isinstance(compat, list) or not compat) and setting:
                         compat = setting.get("compatible_printers")
+                    if (not isinstance(compat, list) or not compat) and code in stock:
+                        compat = stock[code]["compatible_printers"]
                     entry: dict[str, Any] = {
                         "code": code,
                         "name": name,
@@ -1559,6 +1592,9 @@ class Driver(BaseDriver):
                     merged.append(entry)
         except Exception as e:
             logger.warning(f"Could not load cloud/filaments: {e}")
+
+        merged.extend(entry for code, entry in stock.items() if code not in seen)
+        seen.update(stock)
 
         # Cold start / cloud outage: rebuild PFUS entries from the last healthy
         # catalog so model+nozzle lookup still works. Builtins above stay as-is.
@@ -1609,7 +1645,7 @@ class Driver(BaseDriver):
             elif not cloud_ok:
                 logger.warning(
                     "Cloud preset catalog loaded without /cloud/filaments "
-                    "(builtins only) — PFUS presets unavailable; retrying in 60s"
+                    "(stock profiles only) — PFUS presets unavailable; retrying in 60s"
                 )
             self._variant_index = _build_variant_index_from_presets(merged)
             self._variant_groups = _build_variant_groups_from_index(self._variant_index)
@@ -1654,9 +1690,9 @@ class Driver(BaseDriver):
             logger.debug(f"Could not save preset name cache: {e}")
 
     async def _preset_fits_printer(
-        self, code: str | None, printer_id: int | None = None
+        self, code: str | None, printer_id: int | None = None, *, nozzle_mm: float | None = None
     ) -> bool | None:
-        """True/False when *code*'s preset model is known vs printer_id's model.
+        """Check model and, when requested, nozzle compatibility for a preset.
 
         None when the preset has no parseable model or the printer model is
         unknown — callers must not treat that as a mismatch.
@@ -1673,7 +1709,8 @@ class Driver(BaseDriver):
                 return None
         ctx = await target._get_bambuddy_printer_context()
         name = await self.resolve_preset_name(code)
-        return preset_name_fits_model(name, ctx.get("model"))
+        preset = self._cloud_presets_by_code.get(code) or stock_presets().get(code, {})
+        return preset_fits_printer(preset, name, ctx.get("model"), nozzle_mm)
 
     async def _filament_material(
         self, *, spool_id: int | None = None, filament_id: int | None = None
@@ -1710,9 +1747,7 @@ class Driver(BaseDriver):
         # synced). Sending it leaves Studio with a preset it cannot open.
         if _is_cloud_setting_id(code) and not name and not self._cloud_presets_degraded:
             return False
-        if await self._preset_fits_printer(code) is False:
-            return False
-        if preset_nozzle_fits(name, nozzle_mm) is False:
+        if await self._preset_fits_printer(code, nozzle_mm=nozzle_mm) is False:
             return False
         if preset_material_fits(name, material) is False:
             return False
@@ -2405,12 +2440,18 @@ class Driver(BaseDriver):
         bb_id = bambuddy_printer_id or self._bambuddy_printer_id
         if not bb_id:
             return {"model": "", "nozzle_mm": None, "bambuddy_printer_id": bb_id}
+        live_nozzle = (
+            _reported_nozzle_mm(self._last_bambuddy_status)
+            if bb_id == self._bambuddy_printer_id
+            else None
+        )
         if bb_id in self._printer_context_cache:
-            return self._printer_context_cache[bb_id]
+            ctx = self._printer_context_cache[bb_id]
+            return {**ctx, "nozzle_mm": live_nozzle} if live_nozzle is not None else ctx
 
         ctx: dict[str, Any] = {
             "model": "",
-            "nozzle_mm": None,
+            "nozzle_mm": live_nozzle,
             "bambuddy_printer_id": bb_id,
         }
         try:
@@ -2433,18 +2474,7 @@ class Driver(BaseDriver):
                         )
                 status = await self._bb_get(f"/api/v1/printers/{bb_id}/status")
                 if isinstance(status, dict):
-                    for key in (
-                        "nozzle_diameter",
-                        "nozzle_size",
-                        "nozzle_diameters",
-                        "nozzle_diameter_mm",
-                    ):
-                        if key in status and status[key] not in (None, ""):
-                            if isinstance(status[key], (list, tuple)) and status[key]:
-                                ctx["nozzle_mm"] = _float_or_none(status[key][0])
-                            else:
-                                ctx["nozzle_mm"] = _float_or_none(status[key])
-                            break
+                    ctx["nozzle_mm"] = _reported_nozzle_mm(status) or live_nozzle
         except Exception as e:
             logger.warning(f"Could not fetch printer context for Bambuddy id {bb_id}: {e!r}")
 
@@ -2811,6 +2841,15 @@ class Driver(BaseDriver):
             and _is_cloud_setting_id(pfus)
         ):
             setting_id = pfus
+        elif (
+            exact_code in stock_presets()
+            and stored_fits
+            and stored_is_own
+            and _is_cloud_setting_id(pfus)
+            and coerce_profile_base_name(await self.resolve_preset_name(pfus), pfus).casefold()
+            == base_name.casefold()
+        ):
+            setting_id = pfus
         elif exact_code:
             setting_id = exact_code
         elif stored_fits:
@@ -2920,6 +2959,9 @@ class Driver(BaseDriver):
         """
         if not code:
             return None
+        stock = stock_presets().get(code)
+        if stock:
+            return self._cloud_presets_by_code.get(code, {}).get("name") or stock["name"]
         # 1. id-map forward (AMS-Codes wie SUN20013, GFxx)
         await self._get_cloud_idmap_reverse()
         name = self._cloud_idmap_forward.get(code)
@@ -6426,9 +6468,13 @@ class Driver(BaseDriver):
             prior_setting = cand
             break
         setting_id = await self._resolve_setting_id_for_assign(filament_data)
+        nozzle_mm = (
+            (await self._get_bambuddy_printer_context()).get("nozzle_mm")
+            if setting_id else None
+        )
         if setting_id and not await self._preset_sendable(
             setting_id,
-            nozzle_mm=(await self._get_bambuddy_printer_context()).get("nozzle_mm"),
+            nozzle_mm=nozzle_mm,
             material=filament_data.get("material_type"),
         ):
             logger.warning(
@@ -6730,6 +6776,8 @@ class Driver(BaseDriver):
             "kprofile_setting_id": setting_id,
             "k_value": k_value,  # 0.0 = skip
         }
+        if nozzle_mm is not None:
+            configure_params["nozzle_diameter"] = f"{nozzle_mm:g}"
 
         # Final race check after awaits (cloud resolve / Bambuddy GET): a newer
         # assign or sticky cancel may have claimed the slot while we were resolving.

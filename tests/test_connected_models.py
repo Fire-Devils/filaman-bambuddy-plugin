@@ -23,6 +23,7 @@ def _driver(printer_id: int, bb_id: int, model: str) -> Driver:
     driver._bambuddy_url = "http://bambuddy"
     driver._bambuddy_printer_id = bb_id
     driver._printer_context_cache = {}
+    driver._last_bambuddy_status = {}
     driver._debug_enabled = False
     driver._client = MagicMock()
 
